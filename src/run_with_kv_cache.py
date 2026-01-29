@@ -1,4 +1,3 @@
-# qa_from_long_context.py
 import json, jsonlines
 import time
 from datetime import datetime
@@ -20,16 +19,12 @@ from longcite_modeling_llama import LlamaForCausalLM as AutoModelForCausalLM
 from nltk.tokenize.punkt import PunktSentenceTokenizer
 
 from transformers import LogitsProcessor, LogitsProcessorList
-# 引入 FlagReranker
 from FlagEmbedding import FlagReranker
 from sentence_transformers import SentenceTransformer
 
-# from type_analyzer import HeadConsistencyChecker, StanzaTokenTypeChecker
-# from type_analyzer import SemanticCategoryChecker, PrefixAnchorValidator
 from type_analyzer import SemanticCategoryChecker, FastPrefixValidator
 # from type_analyzer import TypeChecker
 
-# 设置随机种子
 torch.manual_seed(0)
 random.seed(0)
 torch.cuda.manual_seed_all(0)
@@ -54,8 +49,8 @@ logging.basicConfig(
 
 
 embedder = {}
-embedder['en'] = SentenceTransformer("/data/zhanyirui/LLM/bge-base-en-v1.5")
-embedder['zh'] = SentenceTransformer("/data/zhanyirui/LLM/bge-base-zh-v1.5")
+embedder['en'] = SentenceTransformer("/data/LLM/bge-base-en-v1.5", device="cuda:3")
+embedder['zh'] = SentenceTransformer("/data/LLM/bge-base-zh-v1.5", device="cuda:3")
 
 
 # --------------------------
@@ -120,37 +115,27 @@ def build_full_prompt(context, question, language):
 
 
 def merge_and_sort_indices(indices):
-    """
-    辅助函数：去重并合并连续区间
-    输入: [1, 2, 3, 5, 1]
-    输出: [(1, 3), (5, 5)]
-    """
     if not indices:
         return []
     
-    # 1. 去重并排序
     distinct_indices = sorted(list(set(indices)))
     
     merged = []
     if not distinct_indices:
         return merged
 
-    # 2. 合并连续区间
     start = distinct_indices[0]
     end = distinct_indices[0]
 
     for i in range(1, len(distinct_indices)):
         idx = distinct_indices[i]
         if idx == end + 1:
-            # 如果是连续的，延长当前区间
             end = idx
         else:
-            # 如果不连续，保存当前区间，开始新区间
             merged.append((start, end))
             start = idx
             end = idx
     
-    # 添加最后一个区间
     merged.append((start, end))
     return merged
 
@@ -159,36 +144,27 @@ def get_citations(statement, sents, extra_indices=None):
     if extra_indices is None:
         extra_indices = []
 
-    # 1. 从文本中提取现有的引用范围 [x-y]
     c_texts = re.findall(r'<cite>(.*?)</cite>', statement, re.DOTALL)
     spans = sum([re.findall(r"\[([0-9]+\-[0-9]+)\]", c_text, re.DOTALL) for c_text in c_texts], [])
     
-    # 清除原文中的标签，保留纯文本
     statement = re.sub(r'<cite>(.*?)</cite>', '', statement, flags=re.DOTALL)
 
-    # 2. 将文本引用解析为具体的句子索引集合
     all_indices = []
     
-    # 处理文本中的 [st-ed]
     for s in spans:
         try:
             st, ed = [int(x) for x in s.split('-')]
-            # 展开区间 [1-3] -> 1, 2, 3
             all_indices.extend(range(st, ed + 1))
         except:
             continue
             
-    # 3. 加入外部补充的 citation 编号
     all_indices.extend(extra_indices)
 
-    # 4. 过滤越界索引 (防止引用不存在的句子)
     max_sent_idx = len(sents) - 1
     valid_indices = [x for x in all_indices if 0 <= x <= max_sent_idx]
 
-    # 5. 核心步骤：去重 + 合并连续区间
     merged_ranges = merge_and_sort_indices(valid_indices)
 
-    # 6. 构建最终的 Citation 字典对象
     final_citations = []
     for st, ed in merged_ranges:
         final_citations.append({
@@ -196,19 +172,13 @@ def get_citations(statement, sents, extra_indices=None):
             "end_sentence_idx": ed,
             "start_char_idx": sents[st]['start'],
             "end_char_idx": sents[ed]['end'],
-            # 引用内容是区间内所有句子内容的拼接
             'cite': ''.join([x['content'] for x in sents[st:ed+1]]),
         })
 
-    # 返回清理后的文本和前3个引用（根据原代码逻辑保留切片，可按需去掉切片）
     return statement, final_citations[:3]
 
 
 def postprocess(answer, sents, splited_context, added_citations=None):
-    """
-    added_citations: Dict[int, List[int]] 
-    例如: {0: [1, 2], 3: [5]} 表示第0句statement增加引用1和2
-    """
     if added_citations is None:
         added_citations = {}
 
@@ -216,7 +186,6 @@ def postprocess(answer, sents, splited_context, added_citations=None):
     pos = 0
     new_answer = ""
     
-    # 用来追踪当前处理的是第几个 statement，以便从 added_citations 查找
     stmt_index_counter = 0 
 
     while True:
@@ -225,18 +194,13 @@ def postprocess(answer, sents, splited_context, added_citations=None):
             st = len(answer)
         ed = answer.find("</statement>", st)
         
-        # === 处理 <statement> 标签之前的文本 ===
-        # 原逻辑：如果标签前的文本过长，也被视为一个 statement
         statement_text_before = answer[pos:st]
         
         if len(statement_text_before.strip()) > 5:
-            # 这是一个隐式的 statement
             current_added = added_citations.get(stmt_index_counter, [])
             
-            # 即使没有文本里的 cite 标签，也可以加 added_citations
             clean_stmt, citations = get_citations(statement_text_before, sents, current_added)
             
-            # 构建引用字符串 [1-2][4-4]
             c_str = ''.join(['[{}-{}]'.format(c['start_sentence_idx'], c['end_sentence_idx']) for c in citations])
             
             res.append({
@@ -246,7 +210,6 @@ def postprocess(answer, sents, splited_context, added_citations=None):
             new_answer += f"<statement>{clean_stmt}<cite>{c_str}</cite></statement>"
             stmt_index_counter += 1
         else:
-            # 文本太短，直接拼回去，不视为 statement
             res.append({
                 "statement": statement_text_before,
                 "citation": None,
@@ -256,13 +219,11 @@ def postprocess(answer, sents, splited_context, added_citations=None):
         if ed == -1:
             break
 
-        # === 处理 <statement>...</statement> 内部 ===
         statement_content = answer[st+len("<statement>"):ed]
         
         if len(statement_content.strip()) > 0:
             current_added = added_citations.get(stmt_index_counter, [])
             
-            # 调用修改后的 get_citations，传入外部引用
             clean_stmt, citations = get_citations(statement_content, sents, current_added)
             
             res.append({
@@ -274,12 +235,11 @@ def postprocess(answer, sents, splited_context, added_citations=None):
             new_answer += f"<statement>{clean_stmt}<cite>{c_str}</cite></statement>"
             stmt_index_counter += 1
         else:
-            # 空 statement
             res.append({
                 "statement": statement_content,
                 "citation": None,
             })
-            new_answer += statement_content # 这里可能需要保留空标签，视需求而定，原逻辑是保留原始内容
+            new_answer += statement_content
             
         pos = ed + len("</statement>")
     
@@ -289,62 +249,9 @@ def postprocess(answer, sents, splited_context, added_citations=None):
         "splited_context": splited_context.strip(),
         "all_statements": res,
     }
-       
-
-def compress_int_list(nums):
-    # 如果传入的是单个整数，直接返回（这里返回字符串，和下面保持一致）
-    if isinstance(nums, int):
-        return str(nums)
-    
-    # 正常处理列表的情况
-    if not nums:
-        return ""
-    
-    nums = sorted(set(nums))  # 去重并排序
-    ranges = []
-    
-    start = prev = nums[0]
-    
-    for n in nums[1:]:
-        if n == prev + 1:
-            # 仍在连续区间内
-            prev = n
-        else:
-            # 一个区间结束
-            if start == prev:
-                ranges.append(str(start))
-            else:
-                ranges.append(f"{start}-{prev}")
-            start = prev = n
-    
-    # 处理最后一个区间
-    if start == prev:
-        ranges.append(str(start))
-    else:
-        ranges.append(f"{start}-{prev}")
-    
-    return ",".join(ranges)
-
-
-def truncate_by_chars(s: str, max_chars: int) -> str:
-    if max_chars is None or len(s) <= max_chars:
-        return s
-    return s[:max_chars]
-
-def truncate_by_tokens(tokenizer, text: str, max_tokens: int):
-    print("max tokens:", max_tokens)
-    if max_tokens is None:
-        return text
-    ids = tokenizer.encode(text, add_special_tokens=False)
-    print("context tokens:", len(ids))
-    if len(ids) <= max_tokens:
-        return text
-    ids = ids[:max_tokens]
-    return tokenizer.decode(ids, skip_special_tokens=True)
 
 
 def text_split_by_punctuation(original_text: str, return_dict: bool = False):
-    """句子拆分逻辑"""
     text = original_text
     custom_sent_tokenizer = PunktSentenceTokenizer()
     punctuations = r"([。；！？])"
@@ -420,11 +327,18 @@ def load_prefix_tail_index(prefix_tail_file: str, finished_indexes) -> Dict[int,
                     else:
                         # 如果是数字，转换为列表
                         sentence_id_list = [sentence_id] if sentence_id != -1 else []
+                    # index[idx].append({
+                    #     "prefix": pair_data.get("prefix", ""),
+                    #     "tail": pair_data.get("tail", ""),
+                    #     "sentence_id": sentence_id_list,
+                    #     "query": pair_data.get("query", "")  # 可选保存query
+                    # })
                     index[idx].append({
                         "prefix": pair_data.get("prefix", ""),
                         "tail": pair_data.get("tail", ""),
                         "sentence_id": sentence_id_list,
-                        "query": pair_data.get("query", "")  # 可选保存query
+                        "query": pair_data.get("query", ""),  # 可选保存query
+                        "features": pair_data.get("features", "")
                     })
     return dict(index)  # 如果需要返回普通dict，可以转换一下
 
@@ -435,12 +349,12 @@ def init_prefix_tail_index(prefix_tail_file, extra_prefix_tail_file, s):
         prefix_tail_index = load_prefix_tail_index(prefix_tail_file, s)
         print(f"Loaded prefix-tail pairs for {len(prefix_tail_index)} unique indices from {prefix_tail_file}")
 
-    if extra_prefix_tail_file:
-        extra_index = load_prefix_tail_index(extra_prefix_tail_file, s)
-        print(f"Loaded prefix-tail pairs for {len(extra_index)} unique indices from {extra_prefix_tail_file}")
-        for idx, pairs in extra_index.items():
-            prefix_tail_index.setdefault(idx, []).extend(pairs)
-        print(f"After merge, total unique indices in prefix-tail index: {len(prefix_tail_index)}")
+    # if extra_prefix_tail_file:
+    #     extra_index = load_prefix_tail_index(extra_prefix_tail_file, s)
+    #     print(f"Loaded prefix-tail pairs for {len(extra_index)} unique indices from {extra_prefix_tail_file}")
+    #     for idx, pairs in extra_index.items():
+    #         prefix_tail_index.setdefault(idx, []).extend(pairs)
+    #     print(f"After merge, total unique indices in prefix-tail index: {len(prefix_tail_index)}")
     
     # 过滤逻辑 (保持不变)
     print("删除所有prefix长度小于等于2的条目")
@@ -537,24 +451,6 @@ class SafeLongContextQAReplacer:
             prefixed_text = f"为这个句子生成表示以用于检索相关文章：{text}"
         return embedder[self.language].encode([prefixed_text], normalize_embeddings=True)[0]
 
-    def _trim_kv_cache(self, keep_length: int) -> Optional[Tuple]:
-        """
-        KV Cache 切片 (复用自代码2)
-        """
-        if self.kv_cache is None or keep_length <= 0:
-            return None
-            
-        trimmed_kv_cache = []
-        for layer_k, layer_v in self.kv_cache:
-            # Check seq_len dimension (usually dim 2)
-            current_seq_len = layer_k.shape[2]
-            if keep_length < current_seq_len:
-                new_k = layer_k[:, :, :keep_length, :]
-                new_v = layer_v[:, :, :keep_length, :]
-                trimmed_kv_cache.append((new_k, new_v))
-            else:
-                trimmed_kv_cache.append((layer_k, layer_v))
-        return tuple(trimmed_kv_cache)
 
     def _generate_token_step(self, input_ids, past_key_values, use_cache=True):
         """
@@ -705,9 +601,8 @@ class SafeLongContextQAReplacer:
         # 这里不再直接取 argmax，而是获取从高分到低分的索引列表
         # np.argsort 返回升序，[::-1] 反转为降序
         sorted_rerank_indices = np.argsort(scores)[::-1]
-        
+                
         model_features = FastPrefixValidator.extract_features(processed_query)
-
         for rerank_idx in sorted_rerank_indices:
             score = scores[rerank_idx]
             
@@ -721,11 +616,28 @@ class SafeLongContextQAReplacer:
             candidate_pair = self.prefix_tail_pairs[original_idx]
             candidate_prefix = candidate_pair["prefix"]
             
-            if "processed_features" not in candidate_pair:
-                # 如果没缓存，才被迫算一次 (并存回去)
-                candidate_pair["processed_features"] = FastPrefixValidator.extract_features(candidate_prefix)
+            # 消融
+            # return candidate_pair, float(score)
             
-            ref_features = candidate_pair["processed_features"]
+            candidate_features = candidate_pair["features"]
+            
+            # print("###", candidate_features)
+            
+            entities = set(candidate_features.get("entities", []))
+            keywords = set(candidate_features.get("keywords", []))
+            
+            # print(entitie)
+            ref_features = entities, keywords
+            
+            # if "processed_features" not in candidate_pair:
+            #     # 如果没缓存，才被迫算一次 (并存回去)
+            #     candidate_pair["processed_features"] = FastPrefixValidator.extract_features(candidate_prefix)
+            
+            # temp = FastPrefixValidator.extract_features(candidate_prefix)
+            # assert temp == ref_features
+            # print("!yes!")
+            
+            # ref_features = candidate_pair["processed_features"]
             
             prefix_score, is_semantically_aligned = FastPrefixValidator.fast_check(
                 model_features=model_features,
@@ -837,9 +749,6 @@ class SafeLongContextQAReplacer:
         else:
             # 如果 prompt 只有一个词，不需要预热，直接依靠循环第一步生成
             self.kv_cache = None
-        
-        # # 先预热 KV Cache
-        # _, self.kv_cache = self._generate_token_step(input_ids_tensor, None)
         
         # 开始生成
         step = 0
@@ -958,11 +867,9 @@ class SafeLongContextQAReplacer:
                     elif self.check_repeat(current_tokens, tail_ids):
                         is_type_consistent = False
                     else:
-                        # is_type_consistent = SemanticCategoryChecker.check_semantic_consistency(generated_lookahead_str, target_lookahead_str)
+                        is_type_consistent = SemanticCategoryChecker.check_semantic_consistency(generated_lookahead_str, target_lookahead_str)
                         
-                        is_type_consistent = True
-                        
-                        # is_type_consistent = StanzaTokenTypeChecker.check_consistency(generated_lookahead_str, target_lookahead_str)
+                    # is_type_consistent = True
                     
                     copy_events.append({
                         'generated_lookahead_str': generated_lookahead_str,
@@ -1031,6 +938,7 @@ class SafeLongContextQAReplacer:
                                 # print(f"  Step {i}: Target='{target_token_str}' | Prob={target_prob:.4f} | InTop{top_k_check}={is_in_topk}")
                                 
                                 if is_in_topk and target_prob >= prob_threshold:
+                                # if True:
                                     # [通过验证] -> 接受这个 token
                                     accepted_ids.append(target_id)
                                     
@@ -1129,6 +1037,8 @@ def process_dataset_qa(
     need_list = [x for x in samples if x['idx'] not in s]
     # need_list = [x for x in samples if x['idx'] in [9, 737, 744]]
     
+    print(f"Needed Samples: {len(need_list)} || Total_samples: {len(samples)}")
+    
     if len(need_list) == 0:
         return results
     
@@ -1137,7 +1047,7 @@ def process_dataset_qa(
 
     print(f"Initializing Replacer with model: {model_path} and reranker: {reranker_path}")    
     model, tokenizer = load_model(model_path)
-    reranker = FlagReranker(reranker_path, use_fp16=True, device='cuda:1')
+    reranker = FlagReranker(reranker_path, use_fp16=True, device='cuda:3')
     # Warmup!
     _ = reranker.compute_score([["hello", "world"]], batch_size=1)
     print("✅ Reranker warmed up.")
@@ -1153,7 +1063,7 @@ def process_dataset_qa(
             answer = ex.get("answer", "") or ""
             
             
-            # if idx_val not in [208]: continue
+            # if idx_val not in [458]: continue
             # if idx_val == 7: continue
             
             if DEBUG:
